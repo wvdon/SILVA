@@ -102,7 +102,11 @@ def train(model, data_dict: dict, split: pd.Series, max_epochs: int = 400, patie
                 vterms = dict(zip(["nb", "kl_c", "kl_d", "mmd_c", "mmd_d", "cls", "gl"], [round(float(x), 4) for x in np.mean(
                     [[float(t[0]), float(w["kl_comm"] * t[1]), float(w["kl_diff"] * t[2]), float(w["mmd_comm"] * t[3]), float(w["mmd_diff"] * t[4]), float(w["class"] * t[5]), float(w["gl"] * t[6])] for t in vt], 0)]))
             if not np.isfinite(v):
-                raise ValueError("non-finite validation loss")
+                # a non-finite validation loss ends training at the best checkpoint instead of aborting the run
+                if best_state is None:
+                    raise ValueError("non-finite validation loss before any finite checkpoint")
+                print(json.dumps(dict(epoch=epoch, event="non-finite validation loss; stopping at best epoch", best_epoch=best_epoch)), flush=True)
+                break
             history.append(dict(epoch=epoch, optimizer_updates=updates, train_nb=float(np.mean(losses)),
                                 val_total=v, lr=model.opt.param_groups[0]["lr"], val_terms=vterms))
             if verbose:

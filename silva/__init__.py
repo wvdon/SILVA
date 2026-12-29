@@ -5,4 +5,4 @@ from .anchored import (AnchorReference, AnchoredAdditiveDecoder, decoder_from_ch
 from .trainer import make_split, train, embed  # noqa: F401
 from .api import fit  # noqa: F401
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

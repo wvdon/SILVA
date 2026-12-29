@@ -39,8 +39,16 @@ class AdditiveDecoder(nn.Module):
     def __init__(self, d_common: int, d_diffs: list[int], n_genes: int,
                  n_batches: int, param: str = "logmu", gauge_fix: bool = False,
                  hidden: int = 128, interaction: bool = True, spec_ref: bool = False,
-                 detach_zc_in_H: bool = True):
+                 detach_zc_in_H: bool = True, batch_zc_dim: int = 0, batch_zc_ref: bool = False):
         super().__init__()
+        # batch_zc_dim > 0: the donor term depends on cell state, f_batch(b, z_c) = batch_emb[b] + g([e_b, sg(z_c)]), so
+        #   donor effects that differ between cell types (e.g. donor-specific tumour programs) need not live in z_c.
+        #   e_b is a batch_zc_dim-d donor embedding; g's output layer starts at 0. 0 = SILVA 1.0 (per-donor offset only).
+        self.batch_zc_dim = batch_zc_dim
+        # batch_zc_ref: donor-contrast form (SILVA 1.1 default). the z_c-dependent term is g(z_c,b) - mean over donors g(z_c,.),
+        #   so any donor-independent part cancels and the term cannot act as a second shared decoder. last layer is linear,
+        #   so the donor mean is taken on the 64-d hidden layer (cheap even for many donors).
+        self.batch_zc_ref = batch_zc_ref
         # spec_ref: reference-anchored specific branch. term_k = h(z_c, z_d) - h(z_c, z_d_ref), so the
         #   branch is exactly 0 at the reference condition and any pure-z_c component of h cancels.
         self.spec_ref = spec_ref
@@ -75,6 +83,12 @@ class AdditiveDecoder(nn.Module):
             mk_map(d + d_common if interaction else d) for d in d_diffs)
         self.batch_emb = nn.Embedding(n_batches, n_genes)   # per-batch per-gene shift
         nn.init.zeros_(self.batch_emb.weight)
+        if batch_zc_dim > 0:
+            self.batch_zemb = nn.Embedding(n_batches, batch_zc_dim)
+            nn.init.normal_(self.batch_zemb.weight, std=0.1)
+            self.batch_zmap = nn.Sequential(nn.Linear(batch_zc_dim + d_common, 64), nn.LayerNorm(64), nn.ReLU(),
+                                            nn.Linear(64, n_genes))
+            nn.init.zeros_(self.batch_zmap[-1].weight); nn.init.zeros_(self.batch_zmap[-1].bias)
 
     def _maybe_center(self, t: torch.Tensor) -> torch.Tensor:
         return t - t.mean(dim=1, keepdim=True) if self.gauge_fix else t
@@ -92,7 +106,19 @@ class AdditiveDecoder(nn.Module):
                 out = out - m(ref)
             terms[f"spec{k}"] = self._maybe_center(out)
         b = batch_ids[:, 0].long() if batch_ids.dim() == 2 else batch_ids.long()
-        terms["batch"] = self._maybe_center(self.batch_emb(b))
+        bt = self.batch_emb(b)
+        if self.batch_zc_dim > 0:   # cell-state-dependent donor effect (z_c detached: only reconstruction residual flows here)
+            if self.batch_zc_ref:
+                lin1, ln, _, lin2 = self.batch_zmap[0], self.batch_zmap[1], self.batch_zmap[2], self.batch_zmap[3]
+                dd = self.batch_zemb.weight.shape[1]
+                a = self.batch_zemb.weight @ lin1.weight[:, :dd].T                      # [B,64] donor part of layer 1
+                c = z_c.detach() @ lin1.weight[:, dd:].T + lin1.bias                      # [N,64] cell part
+                h_b = torch.relu(ln(a[b] + c))                                           # [N,64] hidden for the cell's own donor
+                h_all = torch.relu(ln(a[None, :, :] + c[:, None, :])).mean(dim=1)        # [N,64] mean hidden over all donors
+                bt = bt + (h_b - h_all) @ lin2.weight.T                                  # bias cancels in the contrast
+            else:
+                bt = bt + self.batch_zmap(torch.cat([self.batch_zemb(b), z_c.detach()], dim=1))
+        terms["batch"] = self._maybe_center(bt)
         return terms
 
     def forward(self, z_c, z_d, batch_ids, drop_batch=False, spec_override=None, z_ref=None):
@@ -153,7 +179,7 @@ class SILVA(scdisinfact):
     def __init__(self, *args, dec_param: str = "logmu", dec_gauge_fix: bool = False,
                  dec_hidden: int = 128, dec_interaction: bool = True,
                  reg_sparse: float = 1e-3, dec_spec_ref: bool = False, ref_label: int = 0, dec_type: str = "additive",
-                 dec_detach_zc_in_H: bool = True, **kwargs):
+                 dec_detach_zc_in_H: bool = True, dec_batch_zc_dim: int = 8, dec_batch_zc_ref: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.dec_spec_ref, self.ref_label = dec_spec_ref, ref_label
         self.reg_sparse = reg_sparse  # L1 on f_spec output weights (sparse gene programs)
@@ -166,7 +192,7 @@ class SILVA(scdisinfact):
             n_batches=len(self.uniq_batch_ids),
             param=dec_param, gauge_fix=dec_gauge_fix, hidden=dec_hidden,
             interaction=dec_interaction, spec_ref=dec_spec_ref,
-            detach_zc_in_H=dec_detach_zc_in_H,
+            detach_zc_in_H=dec_detach_zc_in_H, batch_zc_dim=dec_batch_zc_dim, batch_zc_ref=dec_batch_zc_ref,
         ).to(self.device)
         self.opt = opt.Adam(self.parameters(), lr=self.lr)
 

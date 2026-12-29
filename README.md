@@ -5,7 +5,7 @@ factor** `z_c` and a **condition-specific factor** `z_d`, treats the donor as a 
 decoder** so that every factor's contribution is a readable per-gene quantity:
 
 ```
-eta = gene_bias + F(z_c) + H(z_c, z_d) + B(donor)          log mu = log(library) + eta          X ~ NB(mu, theta_gene)
+eta = gene_bias + F(z_c) + H(z_c, z_d) + B(donor, z_c)          log mu = log(library) + eta          X ~ NB(mu, theta_gene)
 ```
 
 `H` is the per-gene condition attribution; decoding with `z_d` swapped (and the donor term dropped) gives a counterfactual.
@@ -13,6 +13,8 @@ eta = gene_bias + F(z_c) + H(z_c, z_d) + B(donor)          log mu = log(library)
 **What SILVA adds**
 - an additive NB decoder with MLP factor maps, so the shared, condition and donor contributions are separate per-gene terms;
 - `detach z_c in H`: `H` reads `z_c`, but its gradient does not reach the `z_c` encoder ([docs/METHOD.md](docs/METHOD.md));
+- a cell-state-dependent donor term `B(donor, z_c)` in donor-contrast form, so donor effects that differ between cell types
+  are absorbed by the decoder instead of `z_c` ([docs/METHOD.md](docs/METHOD.md));
 - reference-anchored per-gene attribution and counterfactual decoding;
 - the benchmarks and the simulation with known per-gene variance shares.
 
@@ -23,7 +25,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install torch                       # pick the build matching your CUDA
 pip install git+https://github.com/wvdon/SILVA.git     # or, from a clone: pip install -e .
 pip install -e ".[benchmarks]"          # only for the benchmark scripts (scanpy, scib-metrics, scvi-tools, harmonypy)
-python -m unittest discover -s tests    # 16 tests, CPU, a few seconds
+python -m unittest discover -s tests    # 19 tests, CPU, a few seconds
 ```
 
 ## Use
@@ -41,7 +43,7 @@ Command line (writes `model.pt`, `emb.npz`, `config.json`, `history.json`):
 python scripts/train.py --adata data/kang.h5ad --donor-key batch --condition-key condition --out runs/kang_s0 --seed 0
 ```
 
-Defaults ([configs/default.yaml](configs/default.yaml)): `z_c` 32, `z_d` 2, factor-map width 256, NB, all genes (no HVG selection), 10% of every
+Defaults ([configs/default.yaml](configs/default.yaml)): `z_c` 32, `z_d` 2, factor-map width 256, donor embedding 8, NB, all genes (no HVG selection), 10% of every
 donor x condition stratum held out for early stopping. Per-gene attribution and counterfactual decoding: [docs/METHOD.md](docs/METHOD.md).
 
 ## Layout
@@ -53,6 +55,8 @@ benchmarks/pbmc/  prepare_kang.py, score_scib.py, run_scvi.py, run_scdisinfact_o
 benchmarks/simulation/  sim_v1_splatter.R, make_sim_run.py, eval_sim.py
 configs/ docs/ tests/
 ```
+
+SILVA 1.0 (donor term = per-donor offset only) is tag `v1.0.0`; the same model is `--batch-zc-dim 0`.
 
 ## License
 

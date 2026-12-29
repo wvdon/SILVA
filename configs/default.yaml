@@ -1,10 +1,12 @@
-# SILVA final configuration ("v3 + detach z_c in H"). These are the defaults of silva.fit / scripts/train.py.
+# SILVA 1.1 configuration. These are the defaults of silva.fit / scripts/train.py.
 model:
   zc_dim: 32              # shared latent z_c (cell state)
   zd_dim: 2               # specific latent z_d (one condition factor)
   dec_hidden: 256         # width of each factor map F, H (MLP d -> hidden -> genes)
   interaction: true       # H takes [z_c, z_d]: cell-state-specific condition effect
   detach_zc_in_H: true    # H reads z_c but its gradient does not reach the z_c encoder
+  batch_zc_dim: 8         # donor embedding of the cell-state-dependent donor term B(donor, z_c); 0 = SILVA 1.0
+  batch_zc_ref: true      # donor-contrast form g(z_c, b) - mean_donors g(z_c, .)
   param: logmu            # log mu = log(library) + eta (additive, no softmax)
   likelihood: NB          # gene-wise dispersion
 loss_weights:

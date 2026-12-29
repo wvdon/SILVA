@@ -182,11 +182,12 @@ class AnchoredAdditiveDecoder(nn.Module):
         return eta if drop_batch else eta + t["batch"]
 
 
-def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="logmu", gauge_fix=False):
+def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="logmu", gauge_fix=False, batch_zc_ref=True):
     """Rebuild an AdditiveDecoder from a saved SILVA ``model.pt`` (keys 'Dec.*') without touching the file.
 
     Shapes (latent dims, hidden width, number of batches, factors) are read from the state dict.
-    ``param``/``interaction``/``gauge_fix`` are not recoverable from tensor shapes; defaults match v3.
+    ``param``/``interaction``/``gauge_fix``/``batch_zc_ref`` are not recoverable from tensor shapes; defaults match the
+    current SILVA. The size of the cell-state-dependent donor term is read from the checkpoint (absent = SILVA 1.0).
     Returns (decoder, sha256-of-file).
     """
     state = torch.load(model_pt, map_location="cpu", weights_only=True)
@@ -202,7 +203,9 @@ def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="log
         w = dec[f"spec_maps.{k}.0.weight" if hidden else f"spec_maps.{k}.weight"]
         d_diffs.append(w.shape[1] - (d_common if interaction else 0))
     decoder = AdditiveDecoder(d_common, d_diffs, n_genes, dec["batch_emb.weight"].shape[0], param=param,
-                              gauge_fix=gauge_fix, hidden=hidden, interaction=interaction)
+                              gauge_fix=gauge_fix, hidden=hidden, interaction=interaction,
+                              batch_zc_dim=dec["batch_zemb.weight"].shape[1] if "batch_zemb.weight" in dec else 0,
+                              batch_zc_ref=batch_zc_ref)
     decoder.load_state_dict(dec, strict=True)
     return decoder.eval(), file_sha256(model_pt)
 

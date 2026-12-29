@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Train SILVA (v3 + detach z_c in H) on an h5ad with raw counts.
+"""Train SILVA on an h5ad with raw counts.
 
   python scripts/train.py --adata data/kang.h5ad --donor-key batch --condition-key condition --out runs/kang_s0
 
@@ -30,6 +30,8 @@ def main():
     p.add_argument("--reg-kl-comm", type=float, default=1e-5)
     p.add_argument("--reg-mmd-comm", type=float, default=1e-4)
     p.add_argument("--no-detach-zc-h", action="store_true", help="earlier 'v3' behaviour (H gradient reaches Enc_c)")
+    p.add_argument("--batch-zc-dim", type=int, default=8, help="donor-embedding dim of the cell-state-dependent donor term B(donor, z_c); 0 = SILVA 1.0")
+    p.add_argument("--no-batch-zc-ref", action="store_true", help="use g(z_c, b) without the donor-contrast centring")
     p.add_argument("--method", choices=["silva", "scdisinfact"], default="silva", help="scdisinfact = baseline trained with the same loop and split")
     p.add_argument("--max-epochs", type=int, default=400)
     p.add_argument("--tf32", action="store_true", help="allow TF32 matmuls (faster, but unstable with several condition factors)")
@@ -46,7 +48,7 @@ def main():
     model, res, zc, zd = silva.fit(
         a, donor_key=args.donor_key, condition_key=(args.condition_key[0] if len(args.condition_key) == 1 else args.condition_key), counts_layer=args.counts_layer or None,
         zc_dim=args.zc_dim, zd_dim=args.zd_dim, dec_hidden=args.dec_hidden, reg_kl_comm=args.reg_kl_comm,
-        reg_mmd_comm=args.reg_mmd_comm, detach_zc_in_H=not args.no_detach_zc_h, method=args.method, max_epochs=args.max_epochs,
+        reg_mmd_comm=args.reg_mmd_comm, detach_zc_in_H=not args.no_detach_zc_h, method=args.method, batch_zc_dim=args.batch_zc_dim, batch_zc_ref=not args.no_batch_zc_ref, max_epochs=args.max_epochs,
         split=split, seed=args.seed, out=args.out)
     torch.save(res.pop("best_state"), args.out / "model.pt")
     zd_list = zd if isinstance(zd, list) else [zd]   # one array per condition factor

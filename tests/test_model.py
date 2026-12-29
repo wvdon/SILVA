@@ -1,4 +1,4 @@
-"""Core model properties: NB likelihood, additive decomposition, detach z_c in H."""
+"""Core model properties: NB likelihood, additive decomposition, detach z_c in H, cell-state-dependent donor term."""
 import sys, unittest
 from pathlib import Path
 import numpy as np, torch
@@ -51,6 +51,34 @@ class DecoderTest(unittest.TestCase):
         d = self.dec(True); zc = self.zc.detach().clone().requires_grad_(True)
         d(zc, self.zd, self.b)["eta_terms"]["shared"].sum().backward()
         self.assertGreater(float(zc.grad.abs().sum()), 0)
+
+
+class DonorTermTest(unittest.TestCase):
+    """B(b, z_c) = E[b] + g(e_b, sg(z_c)) - mean over donors g(e_b', sg(z_c))."""
+    def dec(self, ref=True):
+        torch.manual_seed(1)
+        d = AdditiveDecoder(4, [2], 9, 3, hidden=8, batch_zc_dim=8, batch_zc_ref=ref)
+        with torch.no_grad():
+            d.batch_zmap[-1].weight.normal_()   # output layer starts at 0; make the term non-trivial
+        return d
+
+    def test_contrast_averages_to_zero_over_donors(self):
+        d = self.dec(); zc = torch.randn(5, 4); zd = [torch.randn(5, 2)]
+        terms = [d.eta_terms(zc, zd, torch.full((5, 1), k))["batch"] for k in range(3)]
+        np.testing.assert_allclose(torch.stack(terms).mean(0).detach().numpy(), 0, atol=1e-5)   # E[b] = 0 here
+
+    def test_term_depends_on_zc_but_gradient_does_not_reach_it(self):
+        d = self.dec(); zc = torch.randn(5, 4, requires_grad=True); zd = [torch.randn(5, 2)]
+        b = torch.tensor([[0], [1], [2], [0], [1]])
+        t1 = d.eta_terms(zc, zd, b)["batch"]
+        self.assertFalse(torch.allclose(t1, d.eta_terms(zc + 1, zd, b)["batch"]))
+        self.assertIsNone(torch.autograd.grad(t1.sum(), zc, allow_unused=True)[0])
+
+    def test_starts_as_silva_1_0(self):
+        torch.manual_seed(1); d = AdditiveDecoder(4, [2], 9, 3, hidden=8, batch_zc_dim=8, batch_zc_ref=True)
+        zc = torch.randn(5, 4); b = torch.tensor([[0], [1], [2], [0], [1]])
+        np.testing.assert_allclose(d.eta_terms(zc, [torch.randn(5, 2)], b)["batch"].detach().numpy(),
+                                   d._maybe_center(d.batch_emb(b[:, 0])).detach().numpy(), atol=1e-6)
 
 
 if __name__ == "__main__":

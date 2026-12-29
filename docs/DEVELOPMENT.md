@@ -8,7 +8,21 @@ All numbers are from this repository's experiments (Kang PBMC, three model seeds
 | version | change | result |
 |---|---|---|
 | v3 | additive NB decoder, MLP factor maps, alternating training | PBMC Total .674 |
-| **v3 + detach** | v3 + `z_c.detach()` inside `H` | PBMC Total .691 +- .009 (Batch .717, Bio .674); no instability in the 3 simulations and 3 PBMC seeds we ran |
+| v3 + detach (SILVA 1.0, tag `v1.0.0`) | v3 + `z_c.detach()` inside `H` | PBMC Total .691 +- .009 (Batch .717, Bio .674); no instability in the 3 simulations and 3 PBMC seeds we ran |
+| **SILVA 1.1** | 1.0 + cell-state-dependent donor term in donor-contrast form (`batch_zc_dim` 8, `batch_zc_ref`) | see below |
+
+## SILVA 1.0 -> 1.1 (max 400 epochs, fp32, same split)
+
+| data | seeds | Total | Batch | Bio | KMeans ARI (10 restarts) |
+|---|---|---|---|---|---|
+| Kang PBMC | 3 | .695 -> .700 | .717 -> .757 | .681 -> .663 | .530 -> .529 |
+| islet | 3 | .673 -> .680 | .639 -> .660 | .696 -> .693 | .530 -> .532 |
+| 7 scIB data sets (average) | 1 | .626 -> .630 | .636 -> .654 (higher in 7/7) | .620 -> .615 (lower in 4/7) | .373 -> .359 |
+
+Batch correction improves on every data set; Bio conservation drops slightly. In the scDesign3 single-factor simulation (10 repeats) the
+condition-gene AUPRC is .607 -> .598, and the Splatter three-factor simulation (20 repeats) is nearly unchanged; neither simulation has a
+cell-type-specific donor effect, so they can only show the cost, not the benefit. The 1.0 numbers above are from the same runs and differ slightly
+from the table above (different scIB run).
 
 ## Single-factor changes on top of the final version (3 seeds)
 
