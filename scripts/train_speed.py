@@ -16,6 +16,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import silva
 from silva import fast
+from silva.api import model_config
+from silva.cli import add_arch_args, arch_kwargs, add_ablation_args, ablation_kwargs
 
 
 def rss_gb():
@@ -41,17 +43,12 @@ class Stages:
         print(json.dumps({"stage": self.name, **{k: round(v, 3) for k, v in r.items()}}), flush=True)
 
 
-def read_light(path, counts_layer):
-    """obs, var_names and the counts layer only (the h5ad also stores X, which SILVA does not use)."""
-    import h5py
-    try:
-        from anndata.io import read_elem
-    except ImportError:
-        from anndata.experimental import read_elem
-    with h5py.File(path, "r") as f:
-        obs = read_elem(f["obs"]); var = read_elem(f["var"])
-        X = read_elem(f["layers"][counts_layer] if counts_layer else f["X"])
-    return obs, var, X
+def read_light(path, counts_layer, reader="fast", workers=None):
+    """obs, var and the counts only (the h5ad also stores X, which SILVA does not use). reader="fast": silva.h5read (large parallel
+    reads, normal reader as fallback); "elem": h5py + anndata read_elem of the same three elements (1.2.0 behaviour)."""
+    from silva import h5read
+    obs, var, X, info = h5read.read_counts(path, counts_layer, workers=workers or h5read.WORKERS, fast=(reader == "fast"))
+    return obs, var, X, info
 
 
 def main():
@@ -74,6 +71,10 @@ def main():
     p.add_argument("--no-fused", action="store_true"); p.add_argument("--mmd-fp32", action="store_true", help="block MMD in float32 (first P1 version)")
     p.add_argument("--variant", default=None); p.add_argument("--concurrent", type=int, default=1, help="own jobs on the node (recorded)")
     p.add_argument("--no-save", action="store_true")
+    p.add_argument("--reader", choices=["fast", "elem", "anndata"], default="fast",
+                   help="fast = silva.h5read (obs, var, counts; parallel large reads); elem = h5py/read_elem of the same elements; "
+                        "anndata = read_h5ad of the whole file (baseline engine of 1.2.0)")
+    p.add_argument("--read-workers", type=int, default=None, help="parallel readers of --reader fast (default silva.h5read.WORKERS)")
     p.add_argument("--storage", choices=["auto", "dense", "sparse-gpu", "cpu-stream"], default="auto",
                    help="where the counts live (fast engine); auto = dense, else sparse-gpu, else cpu-stream by the GPU memory budget")
     p.add_argument("--gpu-mem-cap-gb", type=float, default=None, help="emulate a smaller card: torch.cuda.set_per_process_memory_fraction")
@@ -83,7 +84,9 @@ def main():
     p.add_argument("--pass-floor", type=float, default=None, help="B: passes = min(baseline, max(rule, floor)) x pass-mult")
     p.add_argument("--repeat", type=int, default=1, help="scale tests: stack this many copies of every cell in memory (never for accuracy)")
     p.add_argument("--eval-at-end", action="store_true", help="with --max-batches: run one full validation after the last step")
+    add_arch_args(p); add_ablation_args(p)
     args = p.parse_args()
+    arch = {**arch_kwargs(args), **ablation_kwargs(args)}
     lowlevel = args.schedule is not None or args.passes is not None or args.passes_rule or args.pass_floor is not None \
         or args.pass_mult is not None or args.lr_sched is not None
     try:
@@ -111,9 +114,15 @@ def main():
     if args.engine == "baseline":
         import anndata as ad, scipy.sparse as sp
         from silva._skeleton.model import create_scdisinfact_dataset
-        st.start("read"); a = ad.read_h5ad(args.adata); st.stop()
+        st.start("read")
+        if args.reader == "anndata":
+            a, rec["read"] = silva.h5read.load(args.adata, args.counts_layer or None, reader="anndata")
+        else:
+            obs_, var_, X_, rec["read"] = read_light(args.adata, args.counts_layer or None, args.reader, args.read_workers)
+            a = ad.AnnData(X=X_, obs=obs_, var=var_); del X_
+        st.stop()
         st.start("preprocess")
-        counts = a.layers[args.counts_layer] if args.counts_layer else a.X
+        counts = a.X
         counts = counts if sp.issparse(counts) else sp.csr_matrix(counts)
         assert np.allclose(counts.data, np.round(counts.data))
         meta = pd.DataFrame({**{k: a.obs[k].astype(str).to_numpy() for k in keys}, "batch": a.obs[args.donor_key].astype(str).to_numpy()}, index=a.obs_names)
@@ -122,10 +131,7 @@ def main():
                  else silva.make_split(meta.assign(donor=meta["batch"]), keys + ["batch"], 0.1, args.seed))
         st.stop()
         st.start("build")
-        model = silva.SILVA(data_dict=dd, Ks=[32] + [2] * len(keys), batch_size=64, interval=5, lr=5e-4, reg_mmd_comm=1e-4,
-                            reg_mmd_diff=1e-4, reg_gl=1, reg_class=1, reg_kl_comm=1e-5, reg_kl_diff=1e-2, seed=args.seed, device=dev,
-                            dec_param="logmu", dec_hidden=256, dec_interaction=True, reg_sparse=1e-3, dec_detach_zc_in_H=True,
-                            dec_batch_zc_dim=8, dec_batch_zc_ref=True)
+        model = silva.SILVA(data_dict=dd, seed=args.seed, device=dev, **fast.model_kwargs(**arch, n_factors=len(keys)))
         st.stop()
         st.start("train")
         res = silva.train(model, dd, split, max_epochs=args.max_epochs, out=args.out, max_batches=args.max_batches, step_times=step_times)
@@ -134,7 +140,12 @@ def main():
         obs_names, var_names, N, G, S = a.obs_names, a.var_names, a.n_obs, a.n_vars, len(dd["datasets"])
         res["batches"] = res["optimizer_updates"] // 2
     else:
-        st.start("read"); obs, var, X = read_light(args.adata, args.counts_layer); st.stop()
+        st.start("read")
+        if args.reader == "anndata":
+            a_, rec["read"] = silva.h5read.load(args.adata, args.counts_layer or None, reader="anndata"); obs, var, X = a_.obs, a_.var, a_.X; del a_
+        else:
+            obs, var, X, rec["read"] = read_light(args.adata, args.counts_layer or None, args.reader, args.read_workers)
+        st.stop()
         st.start("preprocess")
         import gc, scipy.sparse as sp
         from silva import storage as stg
@@ -157,7 +168,7 @@ def main():
         try:
             data, model, opts, log = fast.setup_storage(comp, meta, keys, split, dev, storage=args.storage, seed=args.seed, fused=not args.no_fused,
                                                         cap_gb=args.gpu_mem_cap_gb, opts=dict(val_chunk=args.val_chunk, dec_split=args.dec_split,
-                                                                                               val_mmd_group=args.val_mmd_group))
+                                                                                               val_mmd_group=args.val_mmd_group), arch=arch)
         except RuntimeError as e:
             rec["storage_choice"] = str(e); (args.out / "run.json").write_text(json.dumps(rec, indent=2, default=str))
             raise SystemExit(str(e))
@@ -215,12 +226,12 @@ def main():
     (args.out / "run.json").write_text(json.dumps(rec, indent=2, default=str))
     # config.json in the scripts/train.py format, so the existing evaluators read the checkpoint unchanged
     cfg = dict(adata=str(args.adata), out=str(args.out), donor_key=args.donor_key, condition_key=keys, counts_layer=args.counts_layer,
-               split_csv=str(args.split_csv) if args.split_csv else None, zc_dim=32, zd_dim=2, dec_hidden=256, reg_kl_comm=1e-5,
-               reg_mmd_comm=1e-4, no_detach_zc_h=False, batch_zc_ref=True, batch_zc_dim=8, method="silva", max_epochs=args.max_epochs,
+               split_csv=str(args.split_csv) if args.split_csv else None, **arch, no_detach_zc_h=args.no_detach_zc_h,
+               no_batch_zc_ref=args.no_batch_zc_ref, method="silva", max_epochs=args.max_epochs,
                tf32=False, seed=args.seed, best_epoch=rec.get("best_epoch"), best_val_total=rec.get("best_val_total"),
                optimizer_updates=rec.get("optimizer_updates"), seconds=rec["total_seconds"], silva_version=silva.__version__,
                engine=args.engine, schedule=args.schedule, variant=args.variant, mode=args.mode, storage=rec.get("storage_mode"),
-               passes_used=rec.get("full_data_passes"))
+               passes_used=rec.get("full_data_passes"), model_config=model_config(model, arch))
     (args.out / "config.json").write_text(json.dumps(cfg, indent=2, default=str))
     print("done", args.out, json.dumps({k: rec.get(k) for k in ("total_seconds", "best_epoch", "best_val_total", "batches")}, default=str), flush=True)
 

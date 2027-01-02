@@ -280,7 +280,7 @@ def _val_chunked(model, data: GPUData, idx, idx_np, val_chunk: int):
         ct, cn = data.norm(ix, ixn)
         bid = data.bid_t[ix][:, None]
         di = model.inference(counts=cn, batch_ids=bid, print_stat=False)
-        o = model.Dec(di["z_c"], di["z_d"], bid)
+        o = model.Dec(di["z_c"], di["z_d"], bid, z_ref=model.z_ref(len(ix)))
         tot = tot + nb_log_prob(ct, data.lib[ix][:, None].clamp_min(1.0).log() + o["log_term"], model.Dec.log_theta).sum()
         parts.append({k: di[k] for k in ("z_c", "mu_c", "logvar_c", "z_d", "mu_d", "logvar_d")})
     cat = lambda k: torch.cat([p[k] for p in parts])
@@ -306,11 +306,11 @@ def fast_terms(model, plan: MMDPlan, data: GPUData, idx, layout: Layout, phase=N
         tot = 0.0
         for lo in range(0, len(idx), dec_chunk):
             sl = slice(lo, lo + dec_chunk)
-            o = model.Dec(di["z_c"][sl], [z[sl] for z in di["z_d"]], bid[sl])
+            o = model.Dec(di["z_c"][sl], [z[sl] for z in di["z_d"]], bid[sl], z_ref=model.z_ref(ct[sl].shape[0]))
             tot = tot + nb_log_prob(ct[sl], library[sl].log() + o["log_term"], model.Dec.log_theta).sum()
         recon = -tot / (ct.shape[0] * ct.shape[1])
     else:
-        out = model.Dec(di["z_c"], di["z_d"], bid)
+        out = model.Dec(di["z_c"], di["z_d"], bid, z_ref=model.z_ref(ct.shape[0]))
         recon = -nb_log_prob(ct, library.log() + out["log_term"], model.Dec.log_theta).mean()
     res = {"recon": recon}
     return _rest_terms(model, plan, di, dl, layout, phase, res)
@@ -327,7 +327,8 @@ def _rest_terms(model, plan, di, dl, layout, phase, res):
 def _rest_terms_(model, plan, di, dl, layout, phase, res):
     if phase in (None, 1):
         res["kl_c"] = torch.mean(-0.5 * torch.sum(1 + di["logvar_c"] - di["mu_c"] ** 2 - di["logvar_c"].exp(), dim=1), dim=0)
-        res["mmd_c"] = plan.comm(layout, di["mu_c"])
+        # a term whose weight is exactly 0 is not computed (0 x a finite value adds nothing to the loss or any gradient)
+        res["mmd_c"] = plan.comm(layout, di["mu_c"]) if model.lambs["mmd_comm"] != 0 else di["mu_c"].new_zeros(())
     if phase in (None, 2):
         ce = torch.nn.CrossEntropyLoss(reduction="mean")
         kld = 0; cls = 0; gl = 0
@@ -337,8 +338,10 @@ def _rest_terms_(model, plan, di, dl, layout, phase, res):
                                                     + (di["mu_d"][k] - pm) ** 2) / plv.exp(), dim=1), dim=0)
             cls = cls + ce(input=model.classifiers[k](di["z_d"][k]), target=dl[k])
             gl = gl + loss_func.grouplasso(model.Enc_ds[k].fc.fc_layers[0][0].weight, alpha=0.1)
-            gl = gl + model.reg_sparse * model.Dec.spec_maps[k][-1].weight.abs().mean()
-        res.update(kl_d=kld, mmd_d=plan.diff(layout, di["mu_d"]), cls=cls, gl=gl)
+            if hasattr(model.Dec, "spec_maps"):   # as SILVA.loss: the joint control decoder has no H output layer to penalise
+                sm = model.Dec.spec_maps[k]
+                gl = gl + model.reg_sparse * (sm[-1].weight if isinstance(sm, torch.nn.Sequential) else sm.weight).abs().mean()
+        res.update(kl_d=kld, mmd_d=plan.diff(layout, di["mu_d"]) if model.lambs["mmd_diff"] != 0 else di["mu_c"].new_zeros(()), cls=cls, gl=gl)
     return res
 
 
@@ -356,7 +359,7 @@ def split_phase_backward(model, plan: MMDPlan, data: GPUData, idx, layout: Layou
     B, G = ct.shape; step = int(math.ceil(B / k)); tot = torch.zeros((), device=ct.device)
     for lo in range(0, B, step):
         sl = slice(lo, lo + step)
-        out = model.Dec(zc[sl], [z[sl] for z in zd], bid[sl])
+        out = model.Dec(zc[sl], [z[sl] for z in zd], bid[sl], z_ref=model.z_ref(zc[sl].shape[0]))
         part = -nb_log_prob(ct[sl], library[sl] + out["log_term"], model.Dec.log_theta).sum() / (B * G)
         part.backward(); tot = tot + part.detach(); del out, part
     r = _rest_terms(model, plan, di, dl, layout, phase, {"recon": tot})
@@ -387,13 +390,35 @@ def _set_phase(enc_d, enc_c, phase):
 
 
 # --------------------------------------------------------------------------------------------------------- trainer
-def build_model(data: GPUData, seed: int, device, zc_dim=32, zd_dim=2, dec_hidden=256, fused=True, **kw):
+# SILVA 1.1 model settings (silva.fit names) and their defaults; every one is accepted by the fast engine (see build_model)
+ARCH_DEFAULTS = dict(zc_dim=32, zd_dim=2, dec_hidden=256, reg_kl_comm=1e-5, reg_kl_diff=1e-2, reg_mmd_comm=1e-4, reg_mmd_diff=1e-4,
+                     reg_class=1.0, detach_zc_in_H=True, batch_zc_dim=8, batch_zc_ref=True, batch_zc_hidden=64, dec_type="additive",
+                     dec_interaction=True, spec_ref=False, spec_ref_label=0)
+
+
+def model_kwargs(zc_dim=32, zd_dim=2, dec_hidden=256, reg_kl_comm=1e-5, reg_kl_diff=1e-2, reg_mmd_comm=1e-4, reg_mmd_diff=1e-4,
+                 reg_class=1.0, detach_zc_in_H=True, batch_zc_dim=8, batch_zc_ref=True, batch_zc_hidden=64, dec_type="additive",
+                 dec_interaction=True, spec_ref=False, spec_ref_label=0, n_factors=1):
+    """SILVA constructor arguments for the silva.fit settings (shared by both engines, so they build the same model)."""
+    return dict(Ks=[zc_dim] + [zd_dim] * n_factors, batch_size=64, interval=5, lr=5e-4, reg_mmd_comm=reg_mmd_comm,
+                reg_mmd_diff=reg_mmd_diff, reg_gl=1, reg_class=reg_class, reg_kl_comm=reg_kl_comm, reg_kl_diff=reg_kl_diff,
+                dec_param="logmu", dec_hidden=dec_hidden, dec_interaction=dec_interaction, reg_sparse=1e-3,
+                dec_detach_zc_in_H=detach_zc_in_H, dec_batch_zc_dim=batch_zc_dim, dec_batch_zc_ref=batch_zc_ref,
+                dec_batch_zc_hidden=batch_zc_hidden, dec_type=dec_type, dec_spec_ref=spec_ref, ref_label=spec_ref_label)
+
+
+def build_model(data: GPUData, seed: int, device, fused=True, arch: dict | None = None, **kw):
+    """arch: silva.fit model settings (keys of ARCH_DEFAULTS); missing keys take the SILVA 1.1 defaults."""
     dd = data.light_datadict()
     K = len(data.cond_ids)
-    m = SILVA(data_dict=dd, Ks=[zc_dim] + [zd_dim] * K, batch_size=64, interval=5, lr=5e-4, reg_mmd_comm=1e-4,
-              reg_mmd_diff=1e-4, reg_gl=1, reg_class=1, reg_kl_comm=1e-5, reg_kl_diff=1e-2, seed=seed, device=device,
-              dec_param="logmu", dec_hidden=dec_hidden, dec_interaction=True, reg_sparse=1e-3, dec_detach_zc_in_H=True,
-              dec_batch_zc_dim=8, dec_batch_zc_ref=True, **kw)
+    arch = dict(arch or {})
+    for k in ("zc_dim", "zd_dim", "dec_hidden"):   # older call style: build_model(data, seed, dev, zc_dim=..)
+        if k in kw:
+            arch[k] = kw.pop(k)
+    bad = set(arch) - set(ARCH_DEFAULTS)
+    if bad:
+        raise TypeError(f"unknown model settings {sorted(bad)}")
+    m = SILVA(data_dict=dd, seed=seed, device=device, **model_kwargs(**arch, n_factors=K), **kw)
     if fused:
         m.opt = torch.optim.Adam(m.parameters(), lr=m.lr, fused=True)
     m.reparametrize = types.MethodType(_reparam_gpu, m)
@@ -808,7 +833,7 @@ def resolve_mode(mode: str | None, schedule=None, passes=None, passes_rule=False
 
 
 def setup_storage(comp, meta, keys, split, device, storage: str = "auto", seed: int = 0, fused: bool = True,
-                  cap_gb: float | None = None, opts: dict | None = None):
+                  cap_gb: float | None = None, opts: dict | None = None, arch: dict | None = None):
     """Build GPUData + model in the chosen storage. auto: dense -> sparse-gpu -> cpu-stream by the GPU memory budget (free memory
     or the emulated cap); pass 1 plain modes (bit-identical to dense), pass 2 exact memory savers only if nothing plain fits.
     Returns (data, model, opts, log); raises RuntimeError if nothing fits. Does not touch the pass count."""
@@ -832,7 +857,7 @@ def setup_storage(comp, meta, keys, split, device, storage: str = "auto", seed: 
                 log.append(dict(pass_=pname, mode=mode, skipped=f"storage {est[mode]/1e9:.1f} GB + 1 GB > budget {budget/1e9:.1f} GB")); continue
             try:
                 data = GPUData(comp, meta, keys, "batch", dev, storage=mode)
-                model = build_model(data, seed, dev, fused=fused)
+                model = build_model(data, seed, dev, fused=fused, arch=arch)
                 if not auto:
                     log.append(dict(mode=mode, explicit=True, storage_gb=data.storage_bytes_gpu / 1e9)); break
                 used = torch.cuda.memory_allocated(dev); ok = None

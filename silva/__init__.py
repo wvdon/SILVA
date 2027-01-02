@@ -5,4 +5,7 @@ from .anchored import (AnchorReference, AnchoredAdditiveDecoder, decoder_from_ch
 from .trainer import make_split, train, embed  # noqa: F401
 from .api import fit  # noqa: F401
 
-__version__ = "1.2.0"
+from . import h5read  # noqa: F401
+from .h5read import read_counts  # noqa: F401
+
+__version__ = "1.2.1"

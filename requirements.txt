@@ -5,6 +5,7 @@ numpy
 scipy
 pandas
 anndata>=0.10
+h5py
 scikit-learn
 scanpy>=1.10
 scib-metrics>=0.5

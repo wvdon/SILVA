@@ -37,7 +37,7 @@ model, result, z_c, z_d = silva.fit(adata, donor_key="donor_id", condition_key="
 adata.obsm["X_silva"] = z_c              # shared latent (cell state), cells x 32
 ```
 
-Training modes (1.2.0, see [CHANGELOG.md](CHANGELOG.md)): `mode="standard"` (default; the 1.1 schedule, for formal results) or `mode="fast"` (fewer full-data passes on large data sets); `--mode` on the command line.
+Training modes (since 1.2.0, see [CHANGELOG.md](CHANGELOG.md)): `mode="standard"` (default; the 1.1 schedule, for formal results) or `mode="fast"` (fewer full-data passes on large data sets); `--mode` on the command line.
 
 Command line (writes `model.pt`, `emb.npz`, `config.json`, `history.json`):
 

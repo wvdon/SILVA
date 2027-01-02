@@ -182,18 +182,33 @@ class AnchoredAdditiveDecoder(nn.Module):
         return eta if drop_batch else eta + t["batch"]
 
 
-def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="logmu", gauge_fix=False, batch_zc_ref=True):
+def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="logmu", gauge_fix=False, batch_zc_ref=True, config=None):
     """Rebuild an AdditiveDecoder from a saved SILVA ``model.pt`` (keys 'Dec.*') without touching the file.
 
-    Shapes (latent dims, hidden width, number of batches, factors) are read from the state dict.
+    Shapes (latent dims, hidden width, number of batches, factors, donor-term size and hidden width) are read from the state dict.
     ``param``/``interaction``/``gauge_fix``/``batch_zc_ref`` are not recoverable from tensor shapes; defaults match the
-    current SILVA. The size of the cell-state-dependent donor term is read from the checkpoint (absent = SILVA 1.0).
+    current SILVA. config: the run's config.json (path or dict); when given, interaction, batch_zc_ref, detach_zc_in_H and
+    spec_ref are taken from its "model_config" (ablation runs), and a joint-decoder run raises ValueError (no additive terms).
     Returns (decoder, sha256-of-file).
     """
+    detach, spec_ref = True, False
+    if config is not None:
+        import json
+        cfg = json.loads(Path(config).read_text()) if not isinstance(config, dict) else config
+        mc = cfg.get("model_config", cfg)
+        if mc.get("dec_type", "additive") == "joint":
+            raise ValueError("joint-decoder checkpoint: there are no shared/condition/donor terms to rebuild (per-term shares do not "
+                             "exist); use counterfactuals of the full model instead")
+        interaction = mc.get("dec_interaction", interaction)
+        batch_zc_ref = mc.get("batch_zc_ref", cfg.get("batch_zc_ref", batch_zc_ref))
+        detach = mc.get("detach_zc_in_H", cfg.get("detach_zc_in_H", not cfg.get("no_detach_zc_h", False)))
+        spec_ref = mc.get("spec_ref", False)
     state = torch.load(model_pt, map_location="cpu", weights_only=True)
     dec = {k[4:]: v for k, v in state.items() if k.startswith("Dec.")}
     if not dec:
         raise ValueError("no 'Dec.*' keys: not an SILVA checkpoint")
+    if "gene_bias" not in dec and any(k.startswith("net.") for k in dec):
+        raise ValueError("joint-decoder checkpoint: no additive terms to rebuild")
     n_genes = n_genes or dec["gene_bias"].numel()
     d_common = dec["shared_map.0.weight"].shape[1] if "shared_map.0.weight" in dec else dec["shared_map.weight"].shape[1]
     hidden = dec["shared_map.0.weight"].shape[0] if "shared_map.0.weight" in dec else 0
@@ -202,10 +217,11 @@ def decoder_from_checkpoint(model_pt, n_genes=None, interaction=True, param="log
     for k in range(n_fac):
         w = dec[f"spec_maps.{k}.0.weight" if hidden else f"spec_maps.{k}.weight"]
         d_diffs.append(w.shape[1] - (d_common if interaction else 0))
+    bz_hidden = dec["batch_zmap.0.weight"].shape[0] if "batch_zmap.3.weight" in dec else (0 if "batch_zmap.0.weight" in dec else 64)
     decoder = AdditiveDecoder(d_common, d_diffs, n_genes, dec["batch_emb.weight"].shape[0], param=param,
                               gauge_fix=gauge_fix, hidden=hidden, interaction=interaction,
                               batch_zc_dim=dec["batch_zemb.weight"].shape[1] if "batch_zemb.weight" in dec else 0,
-                              batch_zc_ref=batch_zc_ref)
+                              batch_zc_ref=batch_zc_ref, batch_zc_hidden=bz_hidden, detach_zc_in_H=detach, spec_ref=spec_ref)
     decoder.load_state_dict(dec, strict=True)
     return decoder.eval(), file_sha256(model_pt)
 
