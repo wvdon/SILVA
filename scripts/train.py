@@ -36,6 +36,12 @@ def main():
     p.add_argument("--max-epochs", type=int, default=400)
     p.add_argument("--tf32", action="store_true", help="allow TF32 matmuls (faster, but unstable with several condition factors)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mode", choices=["standard", "fast"], default="standard",
+                   help="standard = SILVA 1.1 schedule; fast = min(baseline, max(8, round(400*20000/N))) full-data passes")
+    p.add_argument("--engine", choices=["fast", "baseline"], default=None,
+                   help="default: fast on a CUDA GPU with the default architecture, otherwise the original loop (as silva.fit); "
+                        "baseline = original training loop (standard mode only)")
+    p.add_argument("--storage", choices=["auto", "dense", "sparse-gpu", "cpu-stream"], default="auto", help="fast engine: where the counts live")
     args = p.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -49,12 +55,13 @@ def main():
         a, donor_key=args.donor_key, condition_key=(args.condition_key[0] if len(args.condition_key) == 1 else args.condition_key), counts_layer=args.counts_layer or None,
         zc_dim=args.zc_dim, zd_dim=args.zd_dim, dec_hidden=args.dec_hidden, reg_kl_comm=args.reg_kl_comm,
         reg_mmd_comm=args.reg_mmd_comm, detach_zc_in_H=not args.no_detach_zc_h, method=args.method, batch_zc_dim=args.batch_zc_dim, batch_zc_ref=not args.no_batch_zc_ref, max_epochs=args.max_epochs,
-        split=split, seed=args.seed, out=args.out)
+        split=split, seed=args.seed, out=args.out, mode=args.mode, engine=args.engine, storage=args.storage)
     torch.save(res.pop("best_state"), args.out / "model.pt")
     zd_list = zd if isinstance(zd, list) else [zd]   # one array per condition factor
     np.savez_compressed(args.out / "emb.npz", z=zc, z_c=zc, z_d=np.hstack(zd_list), cell_ids=a.obs_names.to_numpy(dtype=str),
                         genes=a.var_names.to_numpy(dtype=str), **{f"z_d{k}": z for k, z in enumerate(zd_list)})
-    (args.out / "config.json").write_text(json.dumps(dict(vars(args), **{k: v for k, v in res.items() if k != "history"},
+    (args.out / "config.json").write_text(json.dumps(dict(vars(args), batch_zc_ref=not args.no_batch_zc_ref,   # key read by the 1.1 evaluators
+                                                       **{k: v for k, v in res.items() if k != "history"},
                                                        seconds=time.time() - t, silva_version=silva.__version__), indent=2, default=str))
     print("done", args.out, "best_epoch", res["best_epoch"], "val_total %.4f" % res["best_val_total"])
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "silva"
-version = "1.1.0"
+version = "1.2.0"
 description = "SILVA: disentangled additive negative-binomial model for single-cell RNA-seq with per-gene factor attribution"
 readme = "README.md"
 license = {text = "GPL-3.0-only"}

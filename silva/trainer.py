@@ -62,7 +62,8 @@ def _set_phase(model: SILVA, phase: int):
 
 
 def train(model, data_dict: dict, split: pd.Series, max_epochs: int = 400, patience: int = 8,
-          eval_every: int = 5, out: Path | None = None, verbose: bool = True, std_floor: bool = False) -> dict:
+          eval_every: int = 5, out: Path | None = None, verbose: bool = True, std_floor: bool = False,
+          max_batches: int | None = None, step_times: list | None = None) -> dict:
     """Train `model` in place and restore its best validation checkpoint.
 
     split: Series of "train" / "validation" indexed by cell id (see `make_split`).
@@ -93,6 +94,12 @@ def train(model, data_dict: dict, split: pd.Series, max_epochs: int = 400, patie
              + model.lambs["kl_diff"] * kld + model.lambs["gl"] * gl).backward()
             model.opt.step(); model.opt.zero_grad(); updates += 1
             losses.append(float(recon.detach()))
+            if step_times is not None:   # profiling only: wall time after each minibatch (two updates)
+                torch.cuda.synchronize(); step_times.append(__import__("time").time())
+            if max_batches is not None and updates // 2 >= max_batches:
+                break
+        if max_batches is not None and updates // 2 >= max_batches:
+            break
         if epoch % eval_every == 0 or epoch == max_epochs - 1:
             model.eval()
             with torch.no_grad():
@@ -124,6 +131,8 @@ def train(model, data_dict: dict, split: pd.Series, max_epochs: int = 400, patie
                 (out / "history.json").write_text(json.dumps(history, indent=2))
             if bad >= patience:
                 break
+    if best_state is None:   # profiling runs (max_batches) can stop before the first evaluation
+        best_state = {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}
     model.load_state_dict(best_state)
     model.eval()
     return dict(best_epoch=best_epoch, best_val_total=best, stopped_epoch=epoch, optimizer_updates=updates,

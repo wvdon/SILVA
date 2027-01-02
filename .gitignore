@@ -54,3 +54,6 @@ venv/
 *.json.key
 secrets/
 gsheets_sa.json
+runs/
+__pycache__/
+*.pyc
